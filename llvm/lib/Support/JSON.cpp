@@ -9,14 +9,20 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/NativeFormatting.h"
 #include "llvm/Support/raw_ostream.h"
+#include <cassert>
 #include <cctype>
 #include <cerrno>
 #include <optional>
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#include <emmintrin.h>
+#endif
 
 namespace llvm {
 namespace json {
@@ -532,17 +538,81 @@ bool Parser::parseNumber(char First, Value &Out) {
   return End == S.end() || parseError("Invalid JSON value (number?)");
 }
 
+// Return the offset of the first byte in [Begin, End) that needs special
+// handling in JSON strings: control characters (< 0x20), '"' (0x22), or
+// '\\' (0x5C). Multi-byte UTF-8 bytes (>= 0x80) are plain and skipped in bulk.
+static size_t findFirstSpecialJSONChar(const char *Begin, const char *End) {
+  const char *Cur = Begin;
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+  const __m128i V1F = _mm_set1_epi8(0x1F);
+  const __m128i VQuote = _mm_set1_epi8('"');
+  const __m128i VBackslash = _mm_set1_epi8('\\');
+  while (static_cast<size_t>(End - Cur) >= 16) {
+    __m128i Chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(Cur));
+    // Unsigned Chunk <= 0x1F iff max_epu8(Chunk, 0x1F) == 0x1F.
+    __m128i IsCtrl = _mm_cmpeq_epi8(_mm_max_epu8(Chunk, V1F), V1F);
+    __m128i IsQuote = _mm_cmpeq_epi8(Chunk, VQuote);
+    __m128i IsBackslash = _mm_cmpeq_epi8(Chunk, VBackslash);
+    __m128i Any = _mm_or_si128(_mm_or_si128(IsCtrl, IsQuote), IsBackslash);
+    unsigned Mask = static_cast<unsigned>(_mm_movemask_epi8(Any));
+    if (Mask != 0)
+      return static_cast<size_t>(Cur - Begin) +
+             static_cast<size_t>(llvm::countr_zero(Mask));
+    Cur += 16;
+  }
+#endif
+  // Scan 8 bytes at a time using portable little-endian unaligned loads:
+  //   HasLess0x20(W) = (W - 0x20..20) & ~W & 0x80..80
+  //   HasZero(X)     = (X - 0x01..01) & ~X & 0x80..80
+  // For every plain byte (b >= 0x20, b != '"', b != '\\'), no subtraction
+  // borrows out of that lane and its bit 7 is 0. At the lowest special byte
+  // lane k, no lower lane borrows into k and bit 7 of lane k is 1, so
+  // countr_zero(Mask) / 8 yields the exact index of the first special byte.
+  constexpr uint64_t Rep01 = 0x0101010101010101ULL;
+  constexpr uint64_t Rep20 = 0x2020202020202020ULL;
+  constexpr uint64_t Rep22 = 0x2222222222222222ULL;
+  constexpr uint64_t Rep5C = 0x5C5C5C5C5C5C5C5CULL;
+  constexpr uint64_t Rep80 = 0x8080808080808080ULL;
+  while (static_cast<size_t>(End - Cur) >= 8) {
+    uint64_t W = support::endian::read64le(Cur);
+    uint64_t Ctrl = (W - Rep20) & ~W;
+    uint64_t Q = W ^ Rep22;
+    uint64_t Quote = (Q - Rep01) & ~Q;
+    uint64_t B = W ^ Rep5C;
+    uint64_t Backslash = (B - Rep01) & ~B;
+    uint64_t Mask = (Ctrl | Quote | Backslash) & Rep80;
+    if (Mask != 0)
+      return static_cast<size_t>(Cur - Begin) +
+             static_cast<size_t>(llvm::countr_zero(Mask) >> 3);
+    Cur += 8;
+  }
+  while (Cur != End) {
+    unsigned char C = static_cast<unsigned char>(*Cur);
+    if (C < 0x20 || C == '"' || C == '\\')
+      break;
+    ++Cur;
+  }
+  return static_cast<size_t>(Cur - Begin);
+}
+
 bool Parser::parseString(std::string &Out) {
   // leading quote was already consumed.
-  for (char C = next(); C != '"'; C = next()) {
+  for (;;) {
+    size_t Plain = findFirstSpecialJSONChar(P, End);
+    if (Plain) {
+      Out.append(P, Plain);
+      P += Plain;
+    }
     if (LLVM_UNLIKELY(P == End))
       return parseError("Unterminated string");
-    if (LLVM_UNLIKELY((C & 0x1f) == C))
+    char C = *P++;
+    if (LLVM_LIKELY(C == '"'))
+      return true;
+    if (LLVM_UNLIKELY(P == End))
+      return parseError("Unterminated string");
+    if (LLVM_UNLIKELY(static_cast<unsigned char>(C) < 0x20))
       return parseError("Control character in string");
-    if (LLVM_LIKELY(C != '\\')) {
-      Out.push_back(C);
-      continue;
-    }
+    assert(C == '\\');
     // Handle escape sequence.
     switch (C = next()) {
     case '"':
@@ -573,7 +643,6 @@ bool Parser::parseString(std::string &Out) {
       return parseError("Invalid escape sequence");
     }
   }
-  return true;
 }
 
 static void encodeUtf8(uint32_t Rune, std::string &Out) {
@@ -728,27 +797,36 @@ std::string fixUTF8(llvm::StringRef S) {
 
 static void quote(llvm::raw_ostream &OS, llvm::StringRef S) {
   OS << '\"';
-  for (unsigned char C : S) {
-    if (C == 0x22 || C == 0x5C)
-      OS << '\\';
-    if (C >= 0x20) {
-      OS << C;
-      continue;
+  const char *Cur = S.begin();
+  const char *End = S.end();
+  while (Cur != End) {
+    size_t Plain = findFirstSpecialJSONChar(Cur, End);
+    if (Plain) {
+      OS << StringRef(Cur, Plain);
+      Cur += Plain;
+      if (Cur == End)
+        break;
     }
-    OS << '\\';
+    unsigned char C = static_cast<unsigned char>(*Cur++);
     switch (C) {
+    case '"':
+      OS << "\\\"";
+      break;
+    case '\\':
+      OS << "\\\\";
+      break;
     // A few characters are common enough to make short escapes worthwhile.
     case '\t':
-      OS << 't';
+      OS << "\\t";
       break;
     case '\n':
-      OS << 'n';
+      OS << "\\n";
       break;
     case '\r':
-      OS << 'r';
+      OS << "\\r";
       break;
     default:
-      OS << 'u';
+      OS << "\\u";
       llvm::write_hex(OS, C, llvm::HexPrintStyle::Lower, 4);
       break;
     }
