@@ -676,6 +676,151 @@ TEST(JSONTest, Path) {
   EXPECT_EQ(Expected, errorContext(V, R));
 }
 
+TEST(JSONTest, StringBulkScanBoundaries) {
+  // Verify quote() and parse() across scalar (0..7), SWAR (8..15), and
+  // SIMD (>=16) chunk boundaries for every ASCII byte value, UTF-8 multibyte
+  // sequences (>= 0x80), and all escape/error positions.
+  auto ExpectedQuote = [](llvm::StringRef S) {
+    static const char Hex[] = "0123456789abcdef";
+    std::string Out;
+    Out.push_back('"');
+    for (unsigned char C : S) {
+      if (C == '"')
+        Out.append("\\\"");
+      else if (C == '\\')
+        Out.append("\\\\");
+      else if (C == '\t')
+        Out.append("\\t");
+      else if (C == '\n')
+        Out.append("\\n");
+      else if (C == '\r')
+        Out.append("\\r");
+      else if (C < 0x20) {
+        Out.append("\\u00");
+        Out.push_back(Hex[(C >> 4) & 0xF]);
+        Out.push_back(Hex[C & 0xF]);
+      } else {
+        Out.push_back(static_cast<char>(C));
+      }
+    }
+    Out.push_back('"');
+    return Out;
+  };
+
+  // Empty string and plain strings of every length 0..48.
+  for (size_t Len = 0; Len <= 48; ++Len) {
+    std::string Plain(Len, 'a');
+    std::string Quoted = s(Plain);
+    EXPECT_EQ(Quoted, "\"" + Plain + "\"");
+    auto Parsed = parse(Quoted);
+    ASSERT_THAT_EXPECTED(Parsed, Succeeded());
+    EXPECT_EQ(Parsed->getAsString(), std::optional<llvm::StringRef>(Plain));
+  }
+
+  // Every ASCII byte 0x00..0x7F at start, middle, and end across
+  // scalar/SWAR/SIMD lengths (1..33).
+  for (unsigned Byte = 0; Byte < 128; ++Byte) {
+    for (size_t Len : {1u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 31u, 32u, 33u}) {
+      for (size_t Pos : {size_t{0}, Len / 2, Len - 1}) {
+        std::string In(Len, 'x');
+        In[Pos] = static_cast<char>(Byte);
+        std::string Quoted = s(In);
+        EXPECT_EQ(Quoted, ExpectedQuote(In))
+            << "Byte=0x" << llvm::format_hex_no_prefix(Byte, 2)
+            << " Len=" << Len << " Pos=" << Pos;
+        auto Parsed = parse(Quoted);
+        ASSERT_THAT_EXPECTED(Parsed, Succeeded());
+        EXPECT_EQ(Parsed->getAsString(), std::optional<llvm::StringRef>(In));
+      }
+    }
+  }
+
+  // Sweep every lane position 0..31 inside a 32-byte string for boundary bytes:
+  // 0x00, 0x1F (control), 0x20 (space), 0x21, 0x22 ('"'), 0x23, 0x5B,
+  // 0x5C ('\\'), 0x5D, 0x7F.
+  for (unsigned Byte : {0x00u, 0x09u, 0x0Au, 0x0Du, 0x1Fu, 0x20u, 0x21u, 0x22u,
+                        0x23u, 0x5Bu, 0x5Cu, 0x5Du, 0x7Fu}) {
+    for (size_t Pos = 0; Pos < 32; ++Pos) {
+      std::string In(32, 'm');
+      In[Pos] = static_cast<char>(Byte);
+      std::string Quoted = s(In);
+      EXPECT_EQ(Quoted, ExpectedQuote(In));
+      auto Parsed = parse(Quoted);
+      ASSERT_THAT_EXPECTED(Parsed, Succeeded());
+      EXPECT_EQ(Parsed->getAsString(), std::optional<llvm::StringRef>(In));
+    }
+  }
+
+  // Multi-byte UTF-8 (>= 0x80) spanning 8/16/32-byte boundaries with and
+  // without escapes and at every alignment offset 0..15.
+  const std::string Utf8Payload =
+      "prefix_0123456789_é_€_𐌶𐌰L𐌾𐍈_\"quoted\"_\\slash\\_\t\n\r_tail_0123456789";
+  for (size_t Pad = 0; Pad < 16; ++Pad) {
+    std::string In = std::string(Pad, 'p') + Utf8Payload;
+    std::string Quoted = s(In);
+    EXPECT_EQ(Quoted, ExpectedQuote(In));
+    auto Parsed = parse(Quoted);
+    ASSERT_THAT_EXPECTED(Parsed, Succeeded());
+    EXPECT_EQ(Parsed->getAsString(), std::optional<llvm::StringRef>(In));
+  }
+
+  // Escapes preceded and followed by long plain runs across SWAR/SIMD chunks.
+  {
+    llvm::StringRef LongEsc =
+        R"("0123456789abcdef\"0123456789abcdef\\\/0123456789\b\f\n\r\t\ud801\udc37tail0123456789abcdef")";
+    std::string Expected =
+        "0123456789abcdef\"0123456789abcdef\\/0123456789\b\f\n\r\t"
+        "\xf0\x90\x90\xb7"
+        "tail0123456789abcdef";
+    auto Parsed = parse(LongEsc);
+    ASSERT_THAT_EXPECTED(Parsed, Succeeded());
+    EXPECT_EQ(Parsed->getAsString(), std::optional<llvm::StringRef>(Expected));
+  }
+}
+
+TEST(JSONTest, StringBulkScanParseErrors) {
+  auto ExpectExactErr = [](llvm::StringRef ExpectedMsg, llvm::StringRef Input) {
+    auto E = parse(Input);
+    ASSERT_FALSE(E) << "Expected error for input of size " << Input.size();
+    EXPECT_EQ(llvm::toString(E.takeError()), ExpectedMsg);
+  };
+
+  // Empty unterminated string.
+  ExpectExactErr("[1:1, byte=1]: Unterminated string", "\"");
+
+  // Unterminated plain strings across scalar, SWAR, and SIMD lengths.
+  for (size_t Len : {1u, 7u, 8u, 9u, 15u, 16u, 17u, 32u, 33u}) {
+    std::string Plain = "\"" + std::string(Len, 'a');
+    std::string Expected =
+        llvm::formatv("[1:{0}, byte={0}]: Unterminated string", Len + 1).str();
+    ExpectExactErr(Expected, Plain);
+
+    // Control character or backslash at the very last byte reports
+    // "Unterminated string" at End, matching the original byte-by-byte parser.
+    std::string EndCtrl = Plain + std::string(1, '\x01');
+    std::string EndSlash = Plain + "\\";
+    std::string ExpectedEnd =
+        llvm::formatv("[1:{0}, byte={0}]: Unterminated string", Len + 2).str();
+    ExpectExactErr(ExpectedEnd, EndCtrl);
+    ExpectExactErr(ExpectedEnd, EndSlash);
+
+    // Control character before EOF reports "Control character in string" at
+    // the exact column/byte offset immediately after the control character.
+    std::string MidCtrl = Plain + std::string(1, '\x1f') + "\"";
+    std::string ExpectedCtrl =
+        llvm::formatv("[1:{0}, byte={0}]: Control character in string", Len + 2)
+            .str();
+    ExpectExactErr(ExpectedCtrl, MidCtrl);
+
+    // Invalid escape after plain run reports exact column/byte offset.
+    std::string BadEsc = Plain + "\\q\"";
+    std::string ExpectedBadEsc =
+        llvm::formatv("[1:{0}, byte={0}]: Invalid escape sequence", Len + 3)
+            .str();
+    ExpectExactErr(ExpectedBadEsc, BadEsc);
+  }
+}
+
 } // namespace
 } // namespace json
 } // namespace llvm
